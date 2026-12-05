@@ -30,9 +30,8 @@ app.config.update(
     PERMANENT_SESSION_LIFETIME=600
 )
 
-# Render sits behind multiple edge proxies. Do not use X-Forwarded-For
-# through ProxyFix for access control: the chain can contain proxy/private IPs
-# and may include client-supplied values. Keep scheme/host forwarding only.
+# Render runs behind Cloudflare and Render's own proxy/load-balancer chain.
+# Do not let ProxyFix interpret X-Forwarded-For as the client address.
 app.wsgi_app = ProxyFix(
     app.wsgi_app,
     x_for=0,
@@ -42,29 +41,28 @@ app.wsgi_app = ProxyFix(
 
 
 def get_client_ip():
-    """
-    Render's Cloudflare edge supplies CF-Connecting-IP as the client address.
-    Do not trust X-Forwarded-For here: it can contain client-forged entries.
-    If the trusted edge header is absent, only accept a globally-routable
-    direct peer address; never save an internal 10.x/172.16-31/192.168 address.
-    """
-    candidate = request.headers.get("CF-Connecting-IP", "").strip()
+    """Return the visitor IP supplied by Render's Cloudflare edge."""
+    # Cloudflare overwrites this header with the connecting visitor's IP.
+    # Render also exposes True-Client-IP on its edge in supported deployments.
+    for header_name in ("CF-Connecting-IP", "True-Client-IP"):
+        candidate = (request.headers.get(header_name) or "").strip()
+        if candidate:
+            try:
+                parsed = ipaddress.ip_address(candidate)
+                return str(parsed) if parsed.is_global else None
+            except ValueError:
+                return None
 
-    if candidate:
-        try:
-            parsed = ipaddress.ip_address(candidate)
-            return str(parsed) if parsed.is_global else None
-        except ValueError:
-            return None
-
-    # Local/direct deployment fallback. Render's 10.x proxy address is rejected.
-    candidate = (request.remote_addr or "").strip()
-    if candidate:
-        try:
-            parsed = ipaddress.ip_address(candidate)
-            return str(parsed) if parsed.is_global else None
-        except ValueError:
-            return None
+    # For local development only. On Render, never mistake an internal
+    # 10.x proxy address for the visitor's public IP.
+    if os.getenv("RENDER", "").lower() != "true":
+        candidate = (request.remote_addr or "").strip()
+        if candidate:
+            try:
+                parsed = ipaddress.ip_address(candidate)
+                return str(parsed) if parsed.is_global else None
+            except ValueError:
+                return None
 
     return None
 
@@ -633,7 +631,7 @@ def consent():
 @app.route("/login")
 def login():
     # 별도 사전 동의 페이지 없이 Discord OAuth 인증을 시작합니다.
-    # ngrok의 X-Forwarded-Proto / Host를 ProxyFix가 반영한
+    # Render의 X-Forwarded-Proto / Host를 ProxyFix가 반영한
     # 현재 공개 주소를 사용해 Discord 인증 URL과 토큰 교환 URI를 일치시킵니다.
     callback_uri = request.url_root.rstrip("/") + "/callback"
 
@@ -834,7 +832,7 @@ def callback():
 
         # 접속 전 IP 수집 안내가 별도로 제공된다는 전제하에,
         # OAuth 콜백 요청의 접속 IP를 보안 기록으로 저장합니다.
-        # Render의 Cloudflare 전달 헤더(CF-Connecting-IP)에서 실제 접속 IP를 가져옵니다.
+        # Render/Cloudflare가 전달한 방문자 IP 헤더를 사용합니다.
         # IP를 저장했다는 사실만으로 별도 동의가 있었다고 기록하지 않습니다.
         ip_address = get_client_ip()
         ip_recorded_at = created_at if ip_address else None
