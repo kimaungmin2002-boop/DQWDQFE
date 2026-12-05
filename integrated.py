@@ -9,6 +9,7 @@ import hmac
 import secrets
 import sqlite3
 import requests
+import ipaddress
 
 from datetime import datetime, timedelta
 from urllib.parse import urlencode
@@ -29,45 +30,44 @@ app.config.update(
     PERMANENT_SESSION_LIFETIME=600
 )
 
-# ngrok is the single trusted reverse proxy in front of this local Flask app.
+# Render는 Cloudflare를 거쳐 요청을 전달합니다. Render 환경에서는
+# X-Forwarded-For 체인 개수에 의존하지 않고, Cloudflare가 설정한 단일 IP
+# 헤더를 확인합니다. 그 외 환경(예: 로컬/별도 프록시)은 기존 설정을 사용합니다.
+IS_RENDER = os.getenv("RENDER", "").strip().lower() in {"1", "true", "yes"}
+TRUSTED_PROXY_FOR_COUNT = (
+    0 if IS_RENDER else int(os.getenv("TRUSTED_PROXY_FOR_COUNT", "2"))
+)
 app.wsgi_app = ProxyFix(
     app.wsgi_app,
-    x_for=1,
+    x_for=TRUSTED_PROXY_FOR_COUNT,
     x_proto=1,
     x_host=1
 )
 
 
-def get_client_public_ip():
-    """신뢰된 ngrok 프록시가 전달한 주소 중 공인 IP를 반환합니다.
-
-    X-Forwarded-For는 프록시가 추가한 실제 클라이언트 주소가 오른쪽에
-    오도록 전달된다는 전제입니다. 오른쪽부터 검사해 사설/예약 주소는 제외합니다.
-    프록시가 없는 경우에도 내부 주소를 공인 IP로 오인하지 않습니다.
-    """
-    import ipaddress
-
-    forwarded = request.headers.get("X-Forwarded-For", "")
-    candidates = [part.strip() for part in forwarded.split(",") if part.strip()]
-
-    # ngrok이 추가한 가장 가까운 클라이언트 주소부터 검사합니다.
-    for candidate in reversed(candidates):
-        try:
-            address = ipaddress.ip_address(candidate)
-        except ValueError:
-            continue
-        if address.is_global:
-            return str(address)
-
-    # 프록시 헤더가 없을 때는 연결 주소가 실제 공인 IP인 경우에만 사용합니다.
+def _validated_public_ip(value):
+    """헤더/주소 문자열을 검증해 공인 IP만 반환합니다."""
+    if not value:
+        return None
     try:
-        address = ipaddress.ip_address(request.remote_addr or "")
-        if address.is_global:
-            return str(address)
-    except ValueError:
-        pass
+        parsed = ipaddress.ip_address(value.strip().strip('"'))
+    except (ValueError, AttributeError):
+        return None
+    return str(parsed) if parsed.is_global else None
 
-    return None
+
+def get_client_public_ip():
+    """Cloudflare 경유 요청은 Cloudflare가 전달한 실제 방문자 IP를 사용합니다."""
+    if request.headers.get("CF-Ray"):
+        for header_name in ("True-Client-IP", "CF-Connecting-IP"):
+            candidate = _validated_public_ip(request.headers.get(header_name))
+            if candidate:
+                return candidate
+        # Cloudflare 경유 표시는 있지만 IP 헤더가 없거나 잘못되면 저장하지 않습니다.
+        return None
+
+    # 로컬/별도 프록시 환경에서는 ProxyFix가 반영한 주소를 사용합니다.
+    return _validated_public_ip(request.remote_addr)
 
 
 # 상세 세션/쿠키 진단 로그는 운영 환경에서 비활성화합니다.
