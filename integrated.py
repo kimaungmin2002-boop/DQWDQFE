@@ -4,7 +4,6 @@ import threading
 import json
 import hmac
 import hashlib
-import ipaddress
 import subprocess
 import hmac
 import secrets
@@ -30,39 +29,43 @@ app.config.update(
     PERMANENT_SESSION_LIFETIME=600
 )
 
-# Render runs behind Cloudflare and Render's own proxy/load-balancer chain.
-# Do not let ProxyFix interpret X-Forwarded-For as the client address.
+# ngrok is the single trusted reverse proxy in front of this local Flask app.
 app.wsgi_app = ProxyFix(
     app.wsgi_app,
-    x_for=0,
+    x_for=1,
     x_proto=1,
     x_host=1
 )
 
 
-def get_client_ip():
-    """Return the visitor IP supplied by Render's Cloudflare edge."""
-    # Cloudflare overwrites this header with the connecting visitor's IP.
-    # Render also exposes True-Client-IP on its edge in supported deployments.
-    for header_name in ("CF-Connecting-IP", "True-Client-IP"):
-        candidate = (request.headers.get(header_name) or "").strip()
-        if candidate:
-            try:
-                parsed = ipaddress.ip_address(candidate)
-                return str(parsed) if parsed.is_global else None
-            except ValueError:
-                return None
+def get_client_public_ip():
+    """신뢰된 ngrok 프록시가 전달한 주소 중 공인 IP를 반환합니다.
 
-    # For local development only. On Render, never mistake an internal
-    # 10.x proxy address for the visitor's public IP.
-    if os.getenv("RENDER", "").lower() != "true":
-        candidate = (request.remote_addr or "").strip()
-        if candidate:
-            try:
-                parsed = ipaddress.ip_address(candidate)
-                return str(parsed) if parsed.is_global else None
-            except ValueError:
-                return None
+    X-Forwarded-For는 프록시가 추가한 실제 클라이언트 주소가 오른쪽에
+    오도록 전달된다는 전제입니다. 오른쪽부터 검사해 사설/예약 주소는 제외합니다.
+    프록시가 없는 경우에도 내부 주소를 공인 IP로 오인하지 않습니다.
+    """
+    import ipaddress
+
+    forwarded = request.headers.get("X-Forwarded-For", "")
+    candidates = [part.strip() for part in forwarded.split(",") if part.strip()]
+
+    # ngrok이 추가한 가장 가까운 클라이언트 주소부터 검사합니다.
+    for candidate in reversed(candidates):
+        try:
+            address = ipaddress.ip_address(candidate)
+        except ValueError:
+            continue
+        if address.is_global:
+            return str(address)
+
+    # 프록시 헤더가 없을 때는 연결 주소가 실제 공인 IP인 경우에만 사용합니다.
+    try:
+        address = ipaddress.ip_address(request.remote_addr or "")
+        if address.is_global:
+            return str(address)
+    except ValueError:
+        pass
 
     return None
 
@@ -442,7 +445,7 @@ def _send_alert(key, message):
 
 def record_event(event_type, severity="warning", detail="", status=None):
     try:
-        ip = get_client_ip() if request else None
+        ip = get_client_public_ip() if request else None
         path = request.path[:300] if request else ""
         method = request.method[:12] if request else ""
         ua = request.headers.get("User-Agent", "")[:240] if request else ""
@@ -498,10 +501,10 @@ def inspect_request():
         for event_type, severity, detail in detected:
             record_event(event_type, severity, detail)
             if severity in ("high", "critical"):
-                _send_alert(event_type, f"🛡️ **보안 감지: {severity.upper()}**\n유형: {event_type}\n경로: `{request.path}`\n메서드: `{request.method}`\n세부: {detail}\nIP 식별값: `{_fingerprint(get_client_ip()) or '미설정'}`")
+                _send_alert(event_type, f"🛡️ **보안 감지: {severity.upper()}**\n유형: {event_type}\n경로: `{request.path}`\n메서드: `{request.method}`\n세부: {detail}\nIP 식별값: `{_fingerprint(get_client_public_ip()) or '미설정'}`")
 
         if detected:
-            fp = _fingerprint(get_client_ip())
+            fp = _fingerprint(get_client_public_ip())
             if _count_recent(fp) >= RATE_THRESHOLD:
                 record_event("repeated_probe_threshold", "critical", "5분 내 의심 요청 기준 초과")
                 _send_alert("repeated_probe_threshold",
@@ -631,7 +634,7 @@ def consent():
 @app.route("/login")
 def login():
     # 별도 사전 동의 페이지 없이 Discord OAuth 인증을 시작합니다.
-    # Render의 X-Forwarded-Proto / Host를 ProxyFix가 반영한
+    # ngrok의 X-Forwarded-Proto / Host를 ProxyFix가 반영한
     # 현재 공개 주소를 사용해 Discord 인증 URL과 토큰 교환 URI를 일치시킵니다.
     callback_uri = request.url_root.rstrip("/") + "/callback"
 
@@ -697,7 +700,7 @@ def callback():
     if request.args.get("iss") != "https://discord.com":
         return "인증 발급자를 확인할 수 없습니다.", 400
 
-    current_ip = get_client_ip() or ""
+    current_ip = get_client_public_ip() or ""
     if current_ip:
         with sqlite3.connect(DB) as con:
             ip_block = con.execute(
@@ -832,9 +835,9 @@ def callback():
 
         # 접속 전 IP 수집 안내가 별도로 제공된다는 전제하에,
         # OAuth 콜백 요청의 접속 IP를 보안 기록으로 저장합니다.
-        # Render/Cloudflare가 전달한 방문자 IP 헤더를 사용합니다.
+        # ProxyFix가 신뢰하도록 설정된 프록시(ngrok)의 전달 정보만 반영합니다.
         # IP를 저장했다는 사실만으로 별도 동의가 있었다고 기록하지 않습니다.
-        ip_address = get_client_ip()
+        ip_address = get_client_public_ip()
         ip_recorded_at = created_at if ip_address else None
         ip_consent = bool(session.get("ip_consent"))
 
