@@ -4,6 +4,7 @@ import threading
 import json
 import hmac
 import hashlib
+import ipaddress
 import subprocess
 import hmac
 import secrets
@@ -29,13 +30,43 @@ app.config.update(
     PERMANENT_SESSION_LIFETIME=600
 )
 
-# ngrok is the single trusted reverse proxy in front of this local Flask app.
+# Render sits behind multiple edge proxies. Do not use X-Forwarded-For
+# through ProxyFix for access control: the chain can contain proxy/private IPs
+# and may include client-supplied values. Keep scheme/host forwarding only.
 app.wsgi_app = ProxyFix(
     app.wsgi_app,
-    x_for=1,
+    x_for=0,
     x_proto=1,
     x_host=1
 )
+
+
+def get_client_ip():
+    """
+    Render's Cloudflare edge supplies CF-Connecting-IP as the client address.
+    Do not trust X-Forwarded-For here: it can contain client-forged entries.
+    If the trusted edge header is absent, only accept a globally-routable
+    direct peer address; never save an internal 10.x/172.16-31/192.168 address.
+    """
+    candidate = request.headers.get("CF-Connecting-IP", "").strip()
+
+    if candidate:
+        try:
+            parsed = ipaddress.ip_address(candidate)
+            return str(parsed) if parsed.is_global else None
+        except ValueError:
+            return None
+
+    # Local/direct deployment fallback. Render's 10.x proxy address is rejected.
+    candidate = (request.remote_addr or "").strip()
+    if candidate:
+        try:
+            parsed = ipaddress.ip_address(candidate)
+            return str(parsed) if parsed.is_global else None
+        except ValueError:
+            return None
+
+    return None
 
 
 # 상세 세션/쿠키 진단 로그는 운영 환경에서 비활성화합니다.
@@ -413,7 +444,7 @@ def _send_alert(key, message):
 
 def record_event(event_type, severity="warning", detail="", status=None):
     try:
-        ip = request.remote_addr if request else None
+        ip = get_client_ip() if request else None
         path = request.path[:300] if request else ""
         method = request.method[:12] if request else ""
         ua = request.headers.get("User-Agent", "")[:240] if request else ""
@@ -469,10 +500,10 @@ def inspect_request():
         for event_type, severity, detail in detected:
             record_event(event_type, severity, detail)
             if severity in ("high", "critical"):
-                _send_alert(event_type, f"🛡️ **보안 감지: {severity.upper()}**\n유형: {event_type}\n경로: `{request.path}`\n메서드: `{request.method}`\n세부: {detail}\nIP 식별값: `{_fingerprint(request.remote_addr) or '미설정'}`")
+                _send_alert(event_type, f"🛡️ **보안 감지: {severity.upper()}**\n유형: {event_type}\n경로: `{request.path}`\n메서드: `{request.method}`\n세부: {detail}\nIP 식별값: `{_fingerprint(get_client_ip()) or '미설정'}`")
 
         if detected:
-            fp = _fingerprint(request.remote_addr)
+            fp = _fingerprint(get_client_ip())
             if _count_recent(fp) >= RATE_THRESHOLD:
                 record_event("repeated_probe_threshold", "critical", "5분 내 의심 요청 기준 초과")
                 _send_alert("repeated_probe_threshold",
@@ -668,7 +699,7 @@ def callback():
     if request.args.get("iss") != "https://discord.com":
         return "인증 발급자를 확인할 수 없습니다.", 400
 
-    current_ip = request.remote_addr or ""
+    current_ip = get_client_ip() or ""
     if current_ip:
         with sqlite3.connect(DB) as con:
             ip_block = con.execute(
@@ -803,9 +834,9 @@ def callback():
 
         # 접속 전 IP 수집 안내가 별도로 제공된다는 전제하에,
         # OAuth 콜백 요청의 접속 IP를 보안 기록으로 저장합니다.
-        # ProxyFix가 신뢰하도록 설정된 프록시(ngrok)의 전달 정보만 반영합니다.
+        # Render의 Cloudflare 전달 헤더(CF-Connecting-IP)에서 실제 접속 IP를 가져옵니다.
         # IP를 저장했다는 사실만으로 별도 동의가 있었다고 기록하지 않습니다.
-        ip_address = request.remote_addr or None
+        ip_address = get_client_ip()
         ip_recorded_at = created_at if ip_address else None
         ip_consent = bool(session.get("ip_consent"))
 
