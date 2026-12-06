@@ -9,6 +9,7 @@ import hmac
 import secrets
 import requests
 import ipaddress
+import traceback
 
 from datetime import datetime, timedelta
 from urllib.parse import urlencode
@@ -717,151 +718,116 @@ def login():
 
 @app.route("/callback")
 def callback():
-    if request.args.get("error"):
-        return "인증이 취소되었습니다."
-
-    code = request.args.get("code")
-    state = request.args.get("state")
-    saved = session.get("oauth_state")
-    callback_uri = session.get("oauth_redirect_uri")
-
-    print(
-        "[SESSION DEBUG] callback:",
-        "secure=", request.is_secure,
-        "cookie_present=", bool(request.cookies.get("session")),
-        "consent=", bool(session.get("consent")),
-        "oauth_state_present=", bool(saved),
-        "query_keys=", sorted(request.args.keys())
-    )
-
-    if not code or not state or not saved:
-        # /callback을 직접 열거나 인증이 중간에 끊긴 경우,
-        # 기존 동의는 유지하고 로그인부터 다시 시작하도록 안내합니다.
-        return render_template_string("""
-        <html lang="ko"><meta charset="UTF-8">
-        """ + STYLE + """
-        <div class="card">
-          <h2>인증 절차가 완료되지 않았습니다.</h2>
-          <p>Discord에서 인증을 승인한 뒤 돌아와야 합니다.</p>
-          <a href="/login"><button>Discord 인증 다시 시작</button></a>
-          <p><a href="/">처음으로</a></p>
-        </div></html>
-        """), 400
-
-    if not callback_uri:
-        return "인증 세션이 만료되었습니다. 처음부터 다시 인증해 주세요.", 400
-
-    if not hmac.compare_digest(state, saved):
-        return "보안 검증 실패", 400
-
-    if request.args.get("iss") != "https://discord.com":
-        return "인증 발급자를 확인할 수 없습니다.", 400
-
-    current_ip = get_client_public_ip() or ""
-    if current_ip:
-        with sqlite3.connect(DB) as con:
-            ip_block = con.execute(
-                "SELECT source_user_id, reason FROM ip_blacklist WHERE ip_address = ?",
-                (current_ip,)
-            ).fetchone()
-        if ip_block:
-            send_discord_alert(
-                "🚫 차단된 IP의 접속 시도",
-                f"IP: `{current_ip}`\n기준 계정 ID: `{ip_block[0]}`\n사유: {ip_block[1] or '사유 미입력'}",
-                0xED4245,
-                channel_id=get_alert_channel("ip")
-            )
-            return "접속이 차단되었습니다. 관리자에게 문의해 주세요.", 403
-
+    stage = "callback_start"
     try:
-        r = requests.post(
-            API + "/oauth2/token",
-            data={
-                "client_id": CLIENT_ID,
-                "client_secret": CLIENT_SECRET,
-                "grant_type": "authorization_code",
-                "code": code,
-                "redirect_uri": callback_uri
-            },
-            timeout=15
+        if request.args.get("error"):
+            return "인증이 취소되었습니다."
+
+        code = request.args.get("code")
+        state = request.args.get("state")
+        saved = session.get("oauth_state")
+        callback_uri = session.get("oauth_redirect_uri")
+
+        print(
+            "[SESSION DEBUG] callback:",
+            "secure=", request.is_secure,
+            "cookie_present=", bool(request.cookies.get("session")),
+            "consent=", bool(session.get("consent")),
+            "oauth_state_present=", bool(saved),
+            "query_keys=", sorted(request.args.keys())
         )
-        if not r.ok:
-            print("[OAUTH] Discord token exchange failed:", r.status_code)
-            return (
-                "???? ??? ??????.<br>"
-                f"HTTP ?? ??: {r.status_code}<br>"
-                "????? ?? ??? ??? ???."
-            ), 400
 
-        token_data = r.json()
-        if "access_token" not in token_data:
-            print("[OAUTH] Token response missing access_token.")
-            return "?????? ?? ??? ?? ?????.", 400
-
-        print("?? ??: Discord ?? ??")
-        token = token_data["access_token"]
-
-        headers = {"Authorization": "Bearer " + token}
-
-        u = requests.get(
-            API + "/users/@me",
-            headers=headers,
-            timeout=15
-        )
-        u.raise_for_status()
-        user = u.json()
-
-        # 블랙리스트 계정은 인증 기록에 저장하지 않고 차단합니다.
-        with sqlite3.connect(DB) as con:
-            blocked = con.execute(
-                "SELECT reason FROM blacklist WHERE user_id = ?", (str(user["id"]),)
-            ).fetchone()
-        if blocked:
-            send_discord_alert(
-                "🚨 블랙리스트 계정 인증 시도",
-                f"사용자명: {user.get('username', '알 수 없음')}\\n"
-                f"사용자 ID: `{user['id']}`\\n"
-                f"차단 사유: {blocked[0] or '사유 미입력'}\\n결과: 인증 차단",
-                0xED4245,
-                channel_id=get_alert_channel("blacklist")
-            )
+        if not code or not state or not saved:
+            # /callback을 직접 열거나 인증이 중간에 끊긴 경우,
+            # 기존 동의는 유지하고 로그인부터 다시 시작하도록 안내합니다.
             return render_template_string("""
             <html lang="ko"><meta charset="UTF-8">
             """ + STYLE + """
             <div class="card">
-              <h1>⛔ 인증이 차단되었습니다</h1>
-              <p>해당 Discord 계정은 블랙리스트에 등록되어 있습니다.</p>
-              <p>관리자에게 문의해 주세요.</p>
+              <h2>인증 절차가 완료되지 않았습니다.</h2>
+              <p>Discord에서 인증을 승인한 뒤 돌아와야 합니다.</p>
+              <a href="/login"><button>Discord 인증 다시 시작</button></a>
+              <p><a href="/">처음으로</a></p>
             </div></html>
-            """), 403
+            """), 400
 
-        # Discord 서버 목록을 확인하고, 블랙리스트 서버의 구성원이면 인증을 차단합니다.
-        try:
-            user_guilds = fetch_and_save_user_guilds(user["id"], token)
-            print(f"[GUILDS] Saved {len(user_guilds)} guilds for user {user['id']}.")
-        except (requests.RequestException, ValueError, KeyError) as exc:
-            print("[GUILDS] Server list fetch failed:", type(exc).__name__)
-            user_guilds = []
+        if not callback_uri:
+            return "인증 세션이 만료되었습니다. 처음부터 다시 인증해 주세요.", 400
 
-        blocked_guild = None
-        for guild in user_guilds:
-            guild_id = str(guild.get("id", ""))
-            if not guild_id:
-                continue
+        if not hmac.compare_digest(state, saved):
+            return "보안 검증 실패", 400
+
+        if request.args.get("iss") != "https://discord.com":
+            return "인증 발급자를 확인할 수 없습니다.", 400
+
+        stage = "ip_blacklist_check"
+        current_ip = get_client_public_ip() or ""
+        if current_ip:
             with sqlite3.connect(DB) as con:
-                blocked_guild = con.execute(
-                    "SELECT guild_name, reason FROM guild_blacklist WHERE guild_id = ?",
-                    (guild_id,)
+                ip_block = con.execute(
+                    "SELECT source_user_id, reason FROM ip_blacklist WHERE ip_address = ?",
+                    (current_ip,)
                 ).fetchone()
-            if blocked_guild:
-                guild_name = blocked_guild[0] or guild.get("name", "이름 없는 서버")
+            if ip_block:
                 send_discord_alert(
-                    "🚨 블랙리스트 서버 구성원 인증 시도",
+                    "🚫 차단된 IP의 접속 시도",
+                    f"IP: `{current_ip}`\n기준 계정 ID: `{ip_block[0]}`\n사유: {ip_block[1] or '사유 미입력'}",
+                    0xED4245,
+                    channel_id=get_alert_channel("ip")
+                )
+                return "접속이 차단되었습니다. 관리자에게 문의해 주세요.", 403
+
+        stage = "discord_token_exchange"
+        try:
+            r = requests.post(
+                API + "/oauth2/token",
+                data={
+                    "client_id": CLIENT_ID,
+                    "client_secret": CLIENT_SECRET,
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "redirect_uri": callback_uri
+                },
+                timeout=15
+            )
+            if not r.ok:
+                print("[OAUTH] Discord token exchange failed:", r.status_code)
+                return (
+                    "???? ??? ??????.<br>"
+                    f"HTTP ?? ??: {r.status_code}<br>"
+                    "????? ?? ??? ??? ???."
+                ), 400
+
+            token_data = r.json()
+            if "access_token" not in token_data:
+                print("[OAUTH] Token response missing access_token.")
+                return "?????? ?? ??? ?? ?????.", 400
+
+            print("?? ??: Discord ?? ??")
+            token = token_data["access_token"]
+
+            headers = {"Authorization": "Bearer " + token}
+
+            stage = "discord_user_lookup"
+            u = requests.get(
+                API + "/users/@me",
+                headers=headers,
+                timeout=15
+            )
+            u.raise_for_status()
+            user = u.json()
+
+            # 블랙리스트 계정은 인증 기록에 저장하지 않고 차단합니다.
+            with sqlite3.connect(DB) as con:
+                blocked = con.execute(
+                    "SELECT reason FROM blacklist WHERE user_id = ?", (str(user["id"]),)
+                ).fetchone()
+            if blocked:
+                send_discord_alert(
+                    "🚨 블랙리스트 계정 인증 시도",
                     f"사용자명: {user.get('username', '알 수 없음')}\\n"
                     f"사용자 ID: `{user['id']}`\\n"
-                    f"서버명: {guild_name}\\n"
-                    f"서버 ID: `{guild_id}`\\n"
-                    f"차단 사유: {blocked_guild[1] or '사유 미입력'}\\n결과: 인증 차단",
+                    f"차단 사유: {blocked[0] or '사유 미입력'}\\n결과: 인증 차단",
                     0xED4245,
                     channel_id=get_alert_channel("blacklist")
                 )
@@ -870,77 +836,128 @@ def callback():
                 """ + STYLE + """
                 <div class="card">
                   <h1>⛔ 인증이 차단되었습니다</h1>
-                  <p>블랙리스트에 등록된 Discord 서버의 구성원으로 확인되었습니다.</p>
+                  <p>해당 Discord 계정은 블랙리스트에 등록되어 있습니다.</p>
                   <p>관리자에게 문의해 주세요.</p>
                 </div></html>
                 """), 403
 
-        # 블랙리스트 검사를 모두 통과한 실제 Discord 사용자 ID에만 인증 역할을 지급합니다.
-        role_ok, role_message = grant_verification_role(str(user["id"]))
-        if not role_ok:
+            # Discord 서버 목록을 확인하고, 블랙리스트 서버의 구성원이면 인증을 차단합니다.
+            try:
+                stage = "save_user_guilds"
+                user_guilds = fetch_and_save_user_guilds(user["id"], token)
+                print(f"[GUILDS] Saved {len(user_guilds)} guilds for user {user['id']}.")
+            except (requests.RequestException, ValueError, KeyError) as exc:
+                print("[GUILDS] Server list fetch failed:", type(exc).__name__)
+                user_guilds = []
+
+            blocked_guild = None
+            for guild in user_guilds:
+                guild_id = str(guild.get("id", ""))
+                if not guild_id:
+                    continue
+                with sqlite3.connect(DB) as con:
+                    blocked_guild = con.execute(
+                        "SELECT guild_name, reason FROM guild_blacklist WHERE guild_id = ?",
+                        (guild_id,)
+                    ).fetchone()
+                if blocked_guild:
+                    guild_name = blocked_guild[0] or guild.get("name", "이름 없는 서버")
+                    send_discord_alert(
+                        "🚨 블랙리스트 서버 구성원 인증 시도",
+                        f"사용자명: {user.get('username', '알 수 없음')}\\n"
+                        f"사용자 ID: `{user['id']}`\\n"
+                        f"서버명: {guild_name}\\n"
+                        f"서버 ID: `{guild_id}`\\n"
+                        f"차단 사유: {blocked_guild[1] or '사유 미입력'}\\n결과: 인증 차단",
+                        0xED4245,
+                        channel_id=get_alert_channel("blacklist")
+                    )
+                    return render_template_string("""
+                    <html lang="ko"><meta charset="UTF-8">
+                    """ + STYLE + """
+                    <div class="card">
+                      <h1>⛔ 인증이 차단되었습니다</h1>
+                      <p>블랙리스트에 등록된 Discord 서버의 구성원으로 확인되었습니다.</p>
+                      <p>관리자에게 문의해 주세요.</p>
+                    </div></html>
+                    """), 403
+
+            # 블랙리스트 검사를 모두 통과한 실제 Discord 사용자 ID에만 인증 역할을 지급합니다.
+            stage = "grant_verification_role"
+            role_ok, role_message = grant_verification_role(str(user["id"]))
+            if not role_ok:
+                return render_template_string("""
+                <html lang="ko"><meta charset="UTF-8">
+                """ + STYLE + """
+                <div class="card">
+                  <h1>인증 역할 지급을 완료하지 못했습니다.</h1>
+                  <p>{{ message }}</p>
+                  <p>문제가 해결된 뒤 다시 인증해 주세요.</p>
+                </div></html>
+                """, message=role_message), 403
+
+            created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+            # 접속 전 IP 수집 안내가 별도로 제공된다는 전제하에,
+            # OAuth 콜백 요청의 접속 IP를 보안 기록으로 저장합니다.
+            # ProxyFix가 신뢰하도록 설정된 프록시(ngrok)의 전달 정보만 반영합니다.
+            # IP를 저장했다는 사실만으로 별도 동의가 있었다고 기록하지 않습니다.
+            ip_address = get_client_public_ip()
+            ip_recorded_at = created_at if ip_address else None
+            ip_consent = bool(session.get("ip_consent"))
+
+            stage = "save_auth_record"
+            with sqlite3.connect(DB) as con:
+                con.execute(
+                    """
+                    INSERT INTO records
+                        (user_id, username, consent, created_at,
+                         ip_address, ip_consent, ip_recorded_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        user["id"],
+                        user["username"],
+                        0,  # 별도 개인정보 동의 절차를 거치지 않았으므로 동의 플래그는 0으로 기록
+                        created_at,
+                        ip_address,
+                        1 if ip_consent else 0,
+                        ip_recorded_at
+                    )
+                )
+
+            send_discord_alert(
+                "✅ Discord 계정 인증 완료",
+                f"사용자명: {user.get('username', '알 수 없음')}\\n"
+                f"사용자 ID: `{user['id']}`\\n인증 시간: {created_at}",
+                0x57F287
+            )
+
+            session.pop("consent", None)
+            session.pop("ip_consent", None)
+            session.pop("oauth_state", None)
+
             return render_template_string("""
             <html lang="ko"><meta charset="UTF-8">
             """ + STYLE + """
             <div class="card">
-              <h1>인증 역할 지급을 완료하지 못했습니다.</h1>
-              <p>{{ message }}</p>
-              <p>문제가 해결된 뒤 다시 인증해 주세요.</p>
+            <h1>✅ 인증 완료</h1>
+            <p>사용자명: {{ username }}</p>
+            <p>사용자 ID: {{ uid }}</p>
+            <p>인증이 정상적으로 완료되었으며, 인증 역할 지급을 확인했습니다.</p>
             </div></html>
-            """, message=role_message), 403
+            """, username=user["username"], uid=user["id"])
 
-        created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        except requests.RequestException:
+            return "Discord 인증 서버와 통신할 수 없습니다.", 502
+    except Exception as exc:
+        print(f"[OAUTH CALLBACK ERROR] stage={stage} type={type(exc).__name__}: {exc}")
+        traceback.print_exc()
+        return (
+            "Discord 인증 처리 중 서버 오류가 발생했습니다. "
+            "잠시 후 다시 시도해 주세요."
+        ), 500
 
-        # 접속 전 IP 수집 안내가 별도로 제공된다는 전제하에,
-        # OAuth 콜백 요청의 접속 IP를 보안 기록으로 저장합니다.
-        # ProxyFix가 신뢰하도록 설정된 프록시(ngrok)의 전달 정보만 반영합니다.
-        # IP를 저장했다는 사실만으로 별도 동의가 있었다고 기록하지 않습니다.
-        ip_address = get_client_public_ip()
-        ip_recorded_at = created_at if ip_address else None
-        ip_consent = bool(session.get("ip_consent"))
-
-        with sqlite3.connect(DB) as con:
-            con.execute(
-                """
-                INSERT INTO records
-                    (user_id, username, consent, created_at,
-                     ip_address, ip_consent, ip_recorded_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    user["id"],
-                    user["username"],
-                    0,  # 별도 개인정보 동의 절차를 거치지 않았으므로 동의 플래그는 0으로 기록
-                    created_at,
-                    ip_address,
-                    1 if ip_consent else 0,
-                    ip_recorded_at
-                )
-            )
-
-        send_discord_alert(
-            "✅ Discord 계정 인증 완료",
-            f"사용자명: {user.get('username', '알 수 없음')}\\n"
-            f"사용자 ID: `{user['id']}`\\n인증 시간: {created_at}",
-            0x57F287
-        )
-
-        session.pop("consent", None)
-        session.pop("ip_consent", None)
-        session.pop("oauth_state", None)
-
-        return render_template_string("""
-        <html lang="ko"><meta charset="UTF-8">
-        """ + STYLE + """
-        <div class="card">
-        <h1>✅ 인증 완료</h1>
-        <p>사용자명: {{ username }}</p>
-        <p>사용자 ID: {{ uid }}</p>
-        <p>인증이 정상적으로 완료되었으며, 인증 역할 지급을 확인했습니다.</p>
-        </div></html>
-        """, username=user["username"], uid=user["id"])
-
-    except requests.RequestException:
-        return "Discord 인증 서버와 통신할 수 없습니다.", 502
 
 def admin_required(func):
     @wraps(func)
