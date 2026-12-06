@@ -65,8 +65,11 @@ class _CompatConnection:
     def __init__(self, raw): self.raw = raw
     def execute(self, sql, params=()): return _pg_execute(self.raw, sql, params)
     def executemany(self, sql, seq):
+        # psycopg 3 exposes executemany() on Cursor, not Connection.
         sql = sql.replace("?", "%s")
-        return self.raw.executemany(sql, seq)
+        cursor = self.raw.cursor()
+        cursor.executemany(sql, seq)
+        return cursor
     def __enter__(self): return self
     def __exit__(self, typ, value, tb):
         if typ is None: self.raw.commit()
