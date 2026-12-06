@@ -397,7 +397,7 @@ def get_alert_channel(channel_type="general"):
 
 
 def send_security_alert(title, high_admin_description, admin_description,
-                        color=0xED4245):
+                        color=0xED4245, mention_user_id=None):
     """
     고위관리자 채널에는 전체 정보를, 관리자 채널에는 ID와 차단 사유만 보냅니다.
     두 설정이 실수로 같은 채널이면 정보 노출 방지를 위해 제한된 관리자용 내용만 1회 전송합니다.
@@ -409,25 +409,26 @@ def send_security_alert(title, high_admin_description, admin_description,
         print("[ALERT] 두 알림 채널이 같습니다. IP 노출 방지를 위해 제한 정보만 1회 전송합니다.")
         return send_discord_alert(
             f"{title} · 관리자용", admin_description, color,
-            channel_id=admin_channel
+            channel_id=admin_channel, mention_user_id=mention_user_id
         )
 
     sent = False
     if high_channel:
         sent = send_discord_alert(
             f"{title} · 고위관리자용", high_admin_description, color,
-            channel_id=high_channel
+            channel_id=high_channel, mention_user_id=mention_user_id
         ) or sent
     if admin_channel:
         sent = send_discord_alert(
             f"{title} · 관리자용", admin_description, color,
-            channel_id=admin_channel
+            channel_id=admin_channel, mention_user_id=mention_user_id
         ) or sent
     return sent
 
 
-def send_discord_alert(title, description, color=0x5865F2, channel_id=None):
-    """설정된 Discord 채널로 알림을 보냅니다."""
+def send_discord_alert(title, description, color=0x5865F2, channel_id=None,
+                       mention_user_id=None):
+    """설정된 Discord 채널로 알림을 보냅니다. 대상 사용자 ID가 있으면 실제 멘션합니다."""
     target_channel = (channel_id or get_alert_channel("general")).strip()
     if not DISCORD_BOT_TOKEN or not target_channel:
         print("[ALERT] 봇 토큰 또는 알림 채널 ID가 없어 알림을 건너뜁니다.")
@@ -436,12 +437,16 @@ def send_discord_alert(title, description, color=0x5865F2, channel_id=None):
         response = requests.post(
             f"{API}/channels/{target_channel}/messages",
             headers={"Authorization": f"Bot {DISCORD_BOT_TOKEN}"},
-            json={"embeds": [{
-                "title": str(title)[:256],
-                "description": str(description)[:4000],
-                "color": color,
-                "timestamp": datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
-            }]},
+            json={
+                "content": f"<@{mention_user_id}>" if mention_user_id and str(mention_user_id).isdigit() else None,
+                "allowed_mentions": {"users": [str(mention_user_id)]} if mention_user_id and str(mention_user_id).isdigit() else {"parse": []},
+                "embeds": [{
+                    "title": str(title)[:256],
+                    "description": str(description)[:4000],
+                    "color": color,
+                    "timestamp": datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+                }]
+            },
             timeout=10
         )
         if not response.ok:
@@ -890,7 +895,8 @@ def callback():
                     )
                     send_security_alert(
                         "🚫 차단된 IP 접속 시도",
-                        high_admin_text, admin_text
+                        high_admin_text, admin_text,
+                        mention_user_id=user.get("id")
                     )
                     return "접속이 차단되었습니다. 관리자에게 문의해 주세요.", 403
 
@@ -917,7 +923,8 @@ def callback():
                 )
                 send_security_alert(
                     "🚨 블랙리스트 계정 인증 시도",
-                    high_admin_text, admin_text
+                    high_admin_text, admin_text,
+                    mention_user_id=user.get("id")
                 )
                 return render_template_string("""
                 <html lang="ko"><meta charset="UTF-8">
@@ -967,7 +974,8 @@ def callback():
                     )
                     send_security_alert(
                         "🚨 블랙리스트 서버 구성원 인증 시도",
-                        high_admin_text, admin_text
+                        high_admin_text, admin_text,
+                        mention_user_id=user.get("id")
                     )
                     return render_template_string("""
                     <html lang="ko"><meta charset="UTF-8">
@@ -1317,7 +1325,10 @@ def blacklist_admin():
                 f"Discord 사용자 ID: `{user_id}`\n"
                 f"차단 사유: {reason or '사유 미입력'}"
             )
-            send_security_alert("⛔ 블랙리스트 계정 등록", high_text, admin_text)
+            send_security_alert(
+                "⛔ 블랙리스트 계정 등록", high_text, admin_text,
+                mention_user_id=user_id
+            )
             return redirect("/admin/blacklist")
 
         if action == "add_guild":
@@ -1773,7 +1784,11 @@ async def on_member_join(member: discord.Member):
             color=discord.Color.red()
         )
         try:
-            await channel.send(embed=embed)
+            await channel.send(
+                content=f"<@{member.id}>",
+                embed=embed,
+                allowed_mentions=discord.AllowedMentions(users=[member])
+            )
             print(
                 f"[DETECT] 블랙리스트 입장 감지: user={member.id}, "
                 f"guild={member.guild.id}, audience={audience}"
