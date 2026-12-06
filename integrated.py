@@ -7,7 +7,6 @@ import hashlib
 import subprocess
 import hmac
 import secrets
-import sqlite3
 import requests
 import ipaddress
 
@@ -19,6 +18,65 @@ from dotenv import load_dotenv
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 load_dotenv()
+
+# PostgreSQL-backed compatibility layer: all former SQLite data now lives in DATABASE_URL.
+import re as _sql_re
+import psycopg
+from psycopg.rows import tuple_row
+
+class _DBCompat:
+    Error = psycopg.Error
+    @staticmethod
+    def connect(_database=None, timeout=10):
+        url = os.getenv("DATABASE_URL", "").strip()
+        if not url:
+            raise RuntimeError("DATABASE_URL 환경 변수가 설정되지 않았습니다. Neon PostgreSQL 연결 주소를 Render에 등록하세요.")
+        return psycopg.connect(url, connect_timeout=timeout, row_factory=tuple_row)
+
+sqlite3 = _DBCompat
+
+def _pg_execute(con, sql, params=()):
+    sql = sql.strip()
+    if sql.upper().startswith("PRAGMA TABLE_INFO("):
+        table = sql[sql.find("(")+1:sql.rfind(")")].strip().strip('"`[]')
+        rows = con.execute(
+            "SELECT ordinal_position-1, column_name, data_type, 0, NULL, "
+            "CASE WHEN is_nullable='NO' THEN 1 ELSE 0 END "
+            "FROM information_schema.columns WHERE table_schema=current_schema() "
+            "AND table_name=%s ORDER BY ordinal_position", (table,)
+        ).fetchall()
+        return _CompatCursor(rows)
+    ignore = sql.upper().startswith("INSERT OR IGNORE INTO")
+    if ignore:
+        sql = _sql_re.sub(r"(?i)^INSERT\s+OR\s+IGNORE\s+INTO", "INSERT INTO", sql)
+    sql = _sql_re.sub(r"(?i)INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT", "BIGSERIAL PRIMARY KEY", sql)
+    sql = sql.replace("?", "%s")
+    if ignore:
+        sql = sql.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
+    return con.execute(sql, params or ())
+
+class _CompatCursor:
+    def __init__(self, rows): self._rows, self.rowcount = rows, len(rows)
+    def fetchall(self): return self._rows
+    def fetchone(self): return self._rows[0] if self._rows else None
+
+class _CompatConnection:
+    def __init__(self, raw): self.raw = raw
+    def execute(self, sql, params=()): return _pg_execute(self.raw, sql, params)
+    def executemany(self, sql, seq):
+        sql = sql.replace("?", "%s")
+        return self.raw.executemany(sql, seq)
+    def __enter__(self): return self
+    def __exit__(self, typ, value, tb):
+        if typ is None: self.raw.commit()
+        else: self.raw.rollback()
+        self.raw.close()
+
+_original_connect = _DBCompat.connect
+def _connect_db(database=None, timeout=10):
+    return _CompatConnection(_original_connect(database, timeout=timeout))
+_DBCompat.connect = staticmethod(_connect_db)
+
 
 app = Flask(__name__)
 app.secret_key = os.environ["FLASK_SECRET_KEY"]
@@ -80,7 +138,7 @@ DISCORD_BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN", "").strip()
 ALERT_CHANNEL_ID = os.getenv("ALERT_CHANNEL_ID", "").strip()
 
 API = "https://discord.com/api/v10"
-DB = os.getenv("SECURITY_DB_PATH", "security.db").strip() or "security.db"
+DB = os.getenv("DATABASE_URL", "").strip()
 VERIFY_GUILD_ID = os.getenv("VERIFY_GUILD_ID", "").strip()
 VERIFY_ROLE_ID = os.getenv("VERIFY_ROLE_ID", "").strip()
 
@@ -336,7 +394,6 @@ import re
 import json
 import hmac
 import hashlib
-import sqlite3
 import time
 import threading
 from datetime import datetime, timezone
@@ -346,7 +403,7 @@ import requests
 from flask import request
 
 BASE_DIR = Path(__file__).resolve().parent
-EVENT_DB = Path(os.getenv("SECURITY_EVENT_DB", str(BASE_DIR / "security_events.db")))
+EVENT_DB = "postgresql"
 ALERT_URL = os.getenv("SECURITY_DISCORD_WEBHOOK_URL", "").strip()
 LOG_KEY = os.getenv("SECURITY_LOG_KEY", "").encode("utf-8")
 ALERT_COOLDOWN = int(os.getenv("SECURITY_ALERT_COOLDOWN", "300"))
@@ -1290,7 +1347,6 @@ def logout():
 
 # ===== Embedded Discord bot =====
 import os
-import sqlite3
 
 import discord
 from discord import app_commands
@@ -1299,7 +1355,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 TOKEN = os.getenv("DISCORD_BOT_TOKEN", "").strip()
-DB = os.getenv("SECURITY_DB_PATH", "security.db").strip() or "security.db"
+DB = os.getenv("DATABASE_URL", "").strip()
 VERIFY_URL = os.getenv("VERIFY_URL", "").strip()
 LEGACY_CHANNEL_ID = os.getenv("ALERT_CHANNEL_ID", "").strip()
 BLACKLIST_CHANNEL_ENV = (
