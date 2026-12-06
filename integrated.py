@@ -1171,7 +1171,7 @@ def admin_servers():
                 SELECT user_id, username FROM records
                 WHERE id IN (SELECT MAX(id) FROM records GROUP BY user_id)
             ) AS r ON r.user_id = g.user_id
-            ORDER BY g.guild_name COLLATE NOCASE
+            ORDER BY LOWER(g.guild_name)
         """).fetchall()
 
     # 먼저 사용자별 서버 목록을 구성합니다.
