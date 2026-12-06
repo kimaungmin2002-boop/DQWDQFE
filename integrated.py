@@ -351,18 +351,44 @@ def fetch_and_save_user_guilds(user_id, access_token):
 
 
 def get_alert_channel(channel_type="general"):
-    """DB의 관리자 설정을 우선 사용하고, 없으면 .env 값을 사용합니다."""
+    """DB에 저장된 채널을 우선 사용하고, 미설정 시 기존 채널 설정으로 호환합니다."""
     env_defaults = {
         "blacklist": os.getenv("ALERT_BLACKLIST_CHANNEL_ID", "").strip() or ALERT_CHANNEL_ID,
         "ip": os.getenv("ALERT_IP_CHANNEL_ID", "").strip() or ALERT_CHANNEL_ID,
-        "general": ALERT_CHANNEL_ID
+        "general": ALERT_CHANNEL_ID,
+        "ip_admin": "", "ip_public": "", "id_admin": "", "id_public": "",
     }
     with sqlite3.connect(DB) as con:
         row = con.execute(
             "SELECT channel_id FROM alert_settings WHERE setting_key = ?",
             (channel_type,)
         ).fetchone()
-    return (row[0].strip() if row and row[0].strip() else env_defaults.get(channel_type, ALERT_CHANNEL_ID))
+    saved = row[0].strip() if row and row[0] else ""
+    if saved:
+        return saved
+    if channel_type.startswith("ip_"):
+        return env_defaults["ip"]
+    if channel_type.startswith("id_"):
+        return env_defaults["blacklist"]
+    return env_defaults.get(channel_type, ALERT_CHANNEL_ID)
+
+
+def send_split_alert(alert_type, title, admin_description, public_description,
+                     color=0xED4245):
+    """관리자용/일반용 채널에 각각 다른 정보 수준으로 알림을 보냅니다."""
+    if alert_type not in ("ip", "id"):
+        raise ValueError("alert_type은 'ip' 또는 'id'여야 합니다.")
+    sent = False
+    for audience, description in (
+        ("admin", admin_description), ("public", public_description)
+    ):
+        target = get_alert_channel(f"{alert_type}_{audience}")
+        if target:
+            sent = send_discord_alert(
+                f"{title} · {'관리자용' if audience == 'admin' else '일반용'}",
+                description, color, channel_id=target
+            ) or sent
+    return sent
 
 
 def send_discord_alert(title, description, color=0x5865F2, channel_id=None):
@@ -763,23 +789,6 @@ def callback():
         if request.args.get("iss") != "https://discord.com":
             return "인증 발급자를 확인할 수 없습니다.", 400
 
-        stage = "ip_blacklist_check"
-        current_ip = get_client_public_ip() or ""
-        if current_ip:
-            with sqlite3.connect(DB) as con:
-                ip_block = con.execute(
-                    "SELECT source_user_id, reason FROM ip_blacklist WHERE ip_address = ?",
-                    (current_ip,)
-                ).fetchone()
-            if ip_block:
-                send_discord_alert(
-                    "🚫 차단된 IP의 접속 시도",
-                    f"IP: `{current_ip}`\n기준 계정 ID: `{ip_block[0]}`\n사유: {ip_block[1] or '사유 미입력'}",
-                    0xED4245,
-                    channel_id=get_alert_channel("ip")
-                )
-                return "접속이 차단되었습니다. 관리자에게 문의해 주세요.", 403
-
         stage = "discord_token_exchange"
         try:
             r = requests.post(
@@ -820,20 +829,52 @@ def callback():
             u.raise_for_status()
             user = u.json()
 
+            # Discord 신원을 확인한 뒤 IP 차단을 검사해 관리자 알림에 닉네임을 포함합니다.
+            stage = "ip_blacklist_check"
+            current_ip = get_client_public_ip() or ""
+            if current_ip:
+                with sqlite3.connect(DB) as con:
+                    ip_block = con.execute(
+                        "SELECT source_user_id, reason FROM ip_blacklist WHERE ip_address = ?",
+                        (current_ip,)
+                    ).fetchone()
+                if ip_block:
+                    display_name = user.get("global_name") or user.get("username") or "알 수 없음"
+                    unique_name = user.get("username") or "알 수 없음"
+                    admin_text = (
+                        f"IP: `{current_ip}`\\n"
+                        f"Discord ID: `{user.get('id', '알 수 없음')}`\\n"
+                        f"닉네임: {display_name}\\n"
+                        f"고유 닉네임: {unique_name}\\n"
+                        f"차단 기준 계정 ID: `{ip_block[0]}`\\n"
+                        f"차단 이유: {ip_block[1] or '사유 미입력'}"
+                    )
+                    public_text = (
+                        f"닉네임: {display_name}\\n"
+                        f"차단 이유: {ip_block[1] or '사유 미입력'}"
+                    )
+                    send_split_alert("ip", "🚫 차단된 IP 접속 시도", admin_text, public_text)
+                    return "접속이 차단되었습니다. 관리자에게 문의해 주세요.", 403
+
             # 블랙리스트 계정은 인증 기록에 저장하지 않고 차단합니다.
             with sqlite3.connect(DB) as con:
                 blocked = con.execute(
                     "SELECT reason FROM blacklist WHERE user_id = ?", (str(user["id"]),)
                 ).fetchone()
             if blocked:
-                send_discord_alert(
-                    "🚨 블랙리스트 계정 인증 시도",
-                    f"사용자명: {user.get('username', '알 수 없음')}\\n"
-                    f"사용자 ID: `{user['id']}`\\n"
-                    f"차단 사유: {blocked[0] or '사유 미입력'}\\n결과: 인증 차단",
-                    0xED4245,
-                    channel_id=get_alert_channel("blacklist")
+                display_name = user.get("global_name") or user.get("username") or "알 수 없음"
+                unique_name = user.get("username") or "알 수 없음"
+                admin_text = (
+                    f"Discord ID: `{user['id']}`\\n"
+                    f"고유 닉네임: {unique_name}\\n"
+                    f"닉네임: {display_name}\\n"
+                    f"차단 이유: {blocked[0] or '사유 미입력'}\\n결과: 인증 차단"
                 )
+                public_text = (
+                    f"닉네임: {display_name}\\n"
+                    f"차단 이유: {blocked[0] or '사유 미입력'}"
+                )
+                send_split_alert("id", "🚨 블랙리스트 계정 인증 시도", admin_text, public_text)
                 return render_template_string("""
                 <html lang="ko"><meta charset="UTF-8">
                 """ + STYLE + """
@@ -865,16 +906,22 @@ def callback():
                     ).fetchone()
                 if blocked_guild:
                     guild_name = blocked_guild[0] or guild.get("name", "이름 없는 서버")
-                    send_discord_alert(
-                        "🚨 블랙리스트 서버 구성원 인증 시도",
-                        f"사용자명: {user.get('username', '알 수 없음')}\\n"
-                        f"사용자 ID: `{user['id']}`\\n"
-                        f"서버명: {guild_name}\\n"
-                        f"서버 ID: `{guild_id}`\\n"
-                        f"차단 사유: {blocked_guild[1] or '사유 미입력'}\\n결과: 인증 차단",
-                        0xED4245,
-                        channel_id=get_alert_channel("blacklist")
+                    display_name = user.get("global_name") or user.get("username") or "알 수 없음"
+                    unique_name = user.get("username") or "알 수 없음"
+                    admin_text = (
+                        f"Discord ID: `{user['id']}`\\n"
+                        f"고유 닉네임: {unique_name}\\n"
+                        f"닉네임: {display_name}\\n"
+                        f"차단 서버: {guild_name} (`{guild_id}`)\\n"
+                        f"차단 이유: {blocked_guild[1] or '사유 미입력'}\\n결과: 인증 차단"
                     )
+                    public_text = (
+                        f"닉네임: {display_name}\\n"
+                        f"차단 서버: {guild_name}\\n"
+                        f"차단 이유: {blocked_guild[1] or '사유 미입력'}"
+                    )
+                    send_split_alert("id", "🚨 블랙리스트 서버 구성원 인증 시도",
+                                     admin_text, public_text)
                     return render_template_string("""
                     <html lang="ko"><meta charset="UTF-8">
                     """ + STYLE + """
@@ -1482,10 +1529,77 @@ async def verification_message(interaction: discord.Interaction):
     )
 
 
+@client.tree.command(
+    name="알림채널",
+    description="IP/ID 감지 알림의 관리자용 또는 일반용 채널을 지정합니다."
+)
+@app_commands.choices(
+    종류=[
+        app_commands.Choice(name="IP 감지", value="ip"),
+        app_commands.Choice(name="ID 감지", value="id"),
+    ],
+    구분=[
+        app_commands.Choice(name="관리자용", value="admin"),
+        app_commands.Choice(name="일반용", value="public"),
+    ],
+)
+async def set_alert_channel(
+    interaction: discord.Interaction,
+    종류: app_commands.Choice[str],
+    구분: app_commands.Choice[str],
+    채널: discord.TextChannel,
+):
+    if interaction.guild is None:
+        await interaction.response.send_message("서버 안에서만 사용할 수 있습니다.", ephemeral=True)
+        return
+    if not interaction.user.guild_permissions.manage_guild:
+        await interaction.response.send_message("서버 관리 권한이 있는 관리자만 사용할 수 있습니다.", ephemeral=True)
+        return
+
+    setting_key = f"{종류.value}_{구분.value}"
+    with sqlite3.connect(DB) as con:
+        con.execute(
+            "INSERT INTO alert_settings (setting_key, channel_id) VALUES (?, ?) "
+            "ON CONFLICT(setting_key) DO UPDATE SET channel_id=excluded.channel_id",
+            (setting_key, str(채널.id))
+        )
+    label = "관리자용" if 구분.value == "admin" else "일반용"
+    await interaction.response.send_message(
+        f"✅ {종류.name} {label} 알림 채널을 {채널.mention} 으로 지정했습니다.",
+        ephemeral=True
+    )
+
+
+@client.tree.command(
+    name="알림채널확인",
+    description="현재 IP/ID 관리자용·일반용 알림 채널을 확인합니다."
+)
+async def show_alert_channels(interaction: discord.Interaction):
+    if interaction.guild is None:
+        await interaction.response.send_message("서버 안에서만 사용할 수 있습니다.", ephemeral=True)
+        return
+    if not interaction.user.guild_permissions.manage_guild:
+        await interaction.response.send_message("서버 관리 권한이 있는 관리자만 사용할 수 있습니다.", ephemeral=True)
+        return
+
+    items = [
+        ("ip_admin", "IP 감지 · 관리자용"),
+        ("ip_public", "IP 감지 · 일반용"),
+        ("id_admin", "ID 감지 · 관리자용"),
+        ("id_public", "ID 감지 · 일반용"),
+    ]
+    lines = []
+    for key, label in items:
+        channel_id = get_alert_channel(key)
+        lines.append(f"**{label}:** <#{channel_id}>" if channel_id and channel_id.isdigit()
+                     else f"**{label}:** 미설정")
+    await interaction.response.send_message("\\n".join(lines), ephemeral=True)
+
+
 @client.event
 async def on_ready():
     print(f"봇 온라인: {client.user}")
-    print("실시간 입장 감지 및 /인증메시지 명령어 활성화")
+    print("실시간 입장 감지 및 /인증메시지 /알림채널 /알림채널확인 명령어 활성화")
 
 
 @client.event
@@ -1496,47 +1610,54 @@ async def on_member_join(member: discord.Member):
     if not account and not blocked_guild:
         return
 
-    channel_id = get_blacklist_channel_id()
-    if not channel_id or not channel_id.isdigit():
-        print("[ALERT] 블랙 감지 채널 ID가 설정되지 않았습니다.")
-        return
-
-    channel = client.get_channel(int(channel_id))
-    if channel is None:
-        try:
-            channel = await client.fetch_channel(int(channel_id))
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
-            print("[ALERT] 알림 채널을 찾거나 접근할 수 없습니다:", type(exc).__name__)
-            return
-
-    reasons = []
+    reason_parts = []
     if account:
-        reasons.append(f"계정 블랙 사유: {account[0] or '사유 미입력'}")
+        reason_parts.append(f"계정 블랙 사유: {account[0] or '사유 미입력'}")
     if blocked_guild:
-        reasons.append(f"서버 블랙 사유: {blocked_guild[1] or '사유 미입력'}")
+        reason_parts.append(f"서버 블랙 사유: {blocked_guild[1] or '사유 미입력'}")
+    reason_text = "\\n".join(reason_parts) or "차단 이유 미기재"
 
-    embed = discord.Embed(
-        title="🚨 Discord 블랙리스트 입장 감지",
-        description=(
-            f"**사용자:** {member} (`{member.id}`)\n"
-            f"**입장한 서버:** {member.guild.name} (`{member.guild.id}`)\n"
-            f"**계정 생성일:** {member.created_at.strftime('%Y-%m-%d %H:%M:%S UTC')}\n\n"
-            + "\n".join(reasons)
-        ),
-        color=discord.Color.red()
+    display_name = getattr(member, "global_name", None) or member.name
+    unique_name = member.name
+    admin_text = (
+        f"Discord ID: `{member.id}`\\n"
+        f"고유 닉네임: {unique_name}\\n"
+        f"닉네임: {display_name}\\n"
+        f"입장한 서버: {member.guild.name} (`{member.guild.id}`)\\n"
+        f"차단 이유: {reason_text}"
     )
-    embed.set_footer(
-        text="IP 정보는 Discord에서 제공되지 않아 ID 감지에만 표시됩니다."
+    public_text = (
+        f"닉네임: {display_name}\\n"
+        f"입장한 서버: {member.guild.name}\\n"
+        f"차단 이유: {reason_text}"
     )
 
-    try:
-        await channel.send(embed=embed)
-        print(
-            f"[DETECT] 블랙리스트 입장 감지: user={member.id}, "
-            f"guild={member.guild.id}, channel={channel_id}"
+    for audience, description in (("admin", admin_text), ("public", public_text)):
+        channel_id = get_alert_channel(f"id_{audience}")
+        if not channel_id or not channel_id.isdigit():
+            print(f"[ALERT] ID {audience} 채널이 설정되지 않았습니다.")
+            continue
+
+        channel = client.get_channel(int(channel_id))
+        if channel is None:
+            try:
+                channel = await client.fetch_channel(int(channel_id))
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
+                print("[ALERT] 알림 채널을 찾거나 접근할 수 없습니다:", type(exc).__name__)
+                continue
+
+        embed = discord.Embed(
+            title=("🚨 Discord 블랙리스트 입장 감지 · 관리자용"
+                   if audience == "admin" else "🚨 Discord 블랙리스트 입장 감지"),
+            description=description,
+            color=discord.Color.red()
         )
-    except discord.HTTPException as exc:
-        print("[ALERT] Discord 알림 전송 실패:", type(exc).__name__)
+        try:
+            await channel.send(embed=embed)
+            print(f"[DETECT] 블랙리스트 입장 감지: user={member.id}, "
+                  f"guild={member.guild.id}, audience={audience}, channel={channel_id}")
+        except discord.HTTPException as exc:
+            print("[ALERT] Discord 알림 전송 실패:", type(exc).__name__)
 
 
 
