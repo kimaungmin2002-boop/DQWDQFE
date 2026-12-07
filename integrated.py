@@ -843,12 +843,31 @@ def callback():
                 timeout=15
             )
             if not r.ok:
-                print("[OAUTH] Discord token exchange failed:", r.status_code)
+                # 토큰/인증 코드/요청 본문은 절대 로그에 남기지 않고
+                # Discord가 제공한 rate-limit 진단 정보만 기록합니다.
+                safe_headers = {
+                    key: r.headers.get(key)
+                    for key in ("Retry-After", "X-RateLimit-Global",
+                                "X-RateLimit-Bucket", "X-RateLimit-Remaining")
+                    if r.headers.get(key) is not None
+                }
+                safe_body = {}
+                try:
+                    body = r.json()
+                    if isinstance(body, dict):
+                        for key in ("message", "retry_after", "global"):
+                            if key in body:
+                                safe_body[key] = body[key]
+                except ValueError:
+                    pass
+                print("[OAUTH] Discord token exchange failed:",
+                      r.status_code, "rate_headers=", safe_headers,
+                      "safe_body=", safe_body)
                 return (
-                    "???? ??? ??????.<br>"
-                    f"HTTP ?? ??: {r.status_code}<br>"
-                    "????? ?? ??? ??? ???."
-                ), 400
+                    "Discord 인증 서버가 요청을 제한했습니다. 잠시 후 다시 인증해 주세요."
+                    if r.status_code == 429 else
+                    f"Discord 인증에 실패했습니다. (HTTP {r.status_code})"
+                ), 503 if r.status_code == 429 else 400
 
             token_data = r.json()
             if "access_token" not in token_data:
@@ -1798,8 +1817,62 @@ async def on_member_join(member: discord.Member):
 
 
 
+# 한 프로세스 안에서 봇 시작 스레드가 중복 생성되지 않도록 보호합니다.
+_bot_start_lock = threading.Lock()
+_bot_start_claimed = False
+
+def _discord_retry_delay(exc, attempt):
+    """Discord가 준 Retry-After를 우선 존중하고, 없으면 지수 백오프합니다."""
+    retry_after = 0.0
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", {}) or {}
+    try:
+        retry_after = float(headers.get("Retry-After", 0) or 0)
+    except (TypeError, ValueError):
+        retry_after = 0.0
+    # discord.py HTTPException의 응답 본문은 텍스트일 수 있어
+    # 민감정보를 출력하지 않고 retry_after 값만 선택적으로 읽습니다.
+    try:
+        payload = json.loads(getattr(exc, "text", "") or "{}")
+        if isinstance(payload, dict):
+            retry_after = max(retry_after, float(payload.get("retry_after", 0) or 0))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        pass
+    return max(retry_after, min(30 * (2 ** min(attempt, 4)), 300), 5.0)
+
 def run_bot_thread():
-    client.run(TOKEN)
+    global _bot_start_claimed
+    with _bot_start_lock:
+        if _bot_start_claimed:
+            print("[BOT] 같은 프로세스의 중복 봇 시작 요청을 차단했습니다.")
+            return
+        _bot_start_claimed = True
+
+    attempt = 0
+    while True:
+        delay = min(30 * (2 ** min(attempt, 4)), 300)
+        try:
+            print("[BOT] Discord 로그인 시도")
+            client.run(TOKEN, log_handler=None)
+            print("[BOT] Discord 연결이 종료되었습니다. 재연결을 시도합니다.")
+            attempt = 0
+        except discord.HTTPException as exc:
+            if exc.status == 429:
+                delay = _discord_retry_delay(exc, attempt)
+                headers = getattr(getattr(exc, "response", None), "headers", {}) or {}
+                print("[BOT] Discord 429 제한:",
+                      "global=", headers.get("X-RateLimit-Global", "unknown"),
+                      "retry_after=", round(delay, 1), "초")
+            else:
+                delay = min(30 * (2 ** min(attempt, 4)), 300)
+                print("[BOT] Discord HTTP 오류:", exc.status,
+                      "재시도 대기=", delay, "초")
+        except Exception as exc:
+            delay = min(30 * (2 ** min(attempt, 4)), 300)
+            print("[BOT] 로그인/실행 오류:", type(exc).__name__,
+                  "재시도 대기=", delay, "초")
+        time.sleep(delay)
+        attempt += 1
 
 
 
@@ -1907,10 +1980,20 @@ def start_ngrok():
     except Exception as exc:
         print("[NGROK] 실행 오류:", type(exc).__name__)
 
+_services_start_lock = threading.Lock()
+_services_started = False
+
 def start_services():
-    threading.Thread(target=watchdog_main,daemon=True,name="security-watchdog").start()
-    threading.Thread(target=run_bot_thread,daemon=True,name="discord-bot").start()
-    threading.Thread(target=start_ngrok,daemon=True,name="ngrok-tunnel").start()
+    # Gunicorn 한 worker 안에서 import가 반복되어도 서비스 스레드는 한 번만 시작합니다.
+    global _services_started
+    with _services_start_lock:
+        if _services_started:
+            print("[START] 서비스가 이미 시작되어 중복 실행을 건너뜁니다.")
+            return
+        _services_started = True
+    threading.Thread(target=watchdog_main, daemon=True, name="security-watchdog").start()
+    threading.Thread(target=run_bot_thread, daemon=True, name="discord-bot").start()
+    threading.Thread(target=start_ngrok, daemon=True, name="ngrok-tunnel").start()
     print("[START] 웹사이트, Discord 봇, watchdog, ngrok 시작")
 
 # Gunicorn은 이 파일을 모듈로 import하므로, __main__ 블록 밖에서
